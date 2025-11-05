@@ -1,0 +1,44 @@
+shopify:
+  object: customers
+  fields:
+    - id
+    - created_at
+    - updated_at
+    - first_name
+    - last_name
+    - orders_count
+    - total_spent
+    - tags
+    - email
+    - phone
+    - currency
+    - default_address.address1
+    - default_address.city
+    - default_address.zip
+    - default_address.country
+    - email_marketing_consent.state
+    - sms_marketing_consent.state
+    - metafields.custom.blood_group
+    - metafields.custom.nickname
+    - metafields.custom.total_spent
+
+hubspot:
+  object: contacts
+  fields:
+    email: string
+    firstname: string
+    lastname: string
+    phone: string
+    shopify_customer_id: string
+    shopify_total_orders: string
+    shopify_total_spent: string
+    shopify_tags: string
+    address: string
+    city: string
+    zip: string
+    country: string
+    email_marketing_state: string
+    sms_marketing_state: string
+    blood_group: string
+    nickname: string
+    total_spent: string

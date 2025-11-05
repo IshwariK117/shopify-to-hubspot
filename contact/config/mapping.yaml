@@ -1,0 +1,22 @@
+shopify_customer_to_hubspot_contact:
+  mapping:
+    id: shopify_customer_id
+    first_name: firstname
+    last_name: lastname
+    email: email
+    phone: phone
+    orders_count: shopify_total_orders
+    total_spent: shopify_total_spent
+    tags: shopify_tags
+
+    default_address.address1: address
+    default_address.city: city
+    default_address.zip: zip
+    default_address.country: country
+
+    email_marketing_consent.state: email_marketing_state
+    sms_marketing_consent.state: sms_marketing_state
+
+    metafields.custom.blood_group: blood_group
+    metafields.custom.nickname: nickname
+    metafields.custom.total_spent: total_spent

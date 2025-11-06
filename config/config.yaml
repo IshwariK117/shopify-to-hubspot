@@ -1,0 +1,173 @@
+# Unified generic configuration for Shopify → HubSpot syncs
+
+version: 1
+
+shopify:
+  api_version: "2025-01"
+  objects:
+    customers:
+      object: customers
+      upsert_keys:
+        - email
+        - id # fallback when email missing
+      fields:
+        - id
+        - created_at
+        - updated_at
+        - first_name
+        - last_name
+        - orders_count
+        - total_spent
+        - tags
+        - email
+        - phone
+        - currency
+        - default_address.address1
+        - default_address.city
+        - default_address.zip
+        - default_address.country
+        - email_marketing_consent.state
+        - sms_marketing_consent.state
+      # Metafields index: lists all supported metafields for this object
+      metafields:
+        - namespace: custom
+          key: blood_group
+          description: Customer blood group
+        - namespace: custom
+          key: country
+          description: Customer country
+
+    orders:
+      object: orders
+      upsert_keys:
+        - id
+      fields:
+        - id
+        - order_number
+        - total_price
+        - currency
+        - created_at
+        - updated_at
+        - customer
+        - line_items
+      # Metafields index: lists all supported metafields for this object
+      # Format: namespace.key -> description/type (optional)
+      metafields:
+        - namespace: custom
+          key: address
+          description: Order address
+
+    products:
+      object: products
+      upsert_keys:
+        - id
+      fields:
+        - id
+        - title
+        - sku
+        - variants
+        - created_at
+        - updated_at
+      # Metafields index: lists all supported metafields for this object
+      metafields:
+        - namespace: custom
+          key: product_note
+          description: Additional product notes
+        - namespace: custom
+          key: color
+          description: Product color
+
+hubspot:
+  api:
+    # Default property group per target object
+    default_groups:
+      contacts: contactinformation
+      deals: dealinformation
+      products: productinformation
+  objects:
+    contacts:
+      object: contacts
+      properties:
+        # name: {type, fieldType} — defaults to string/text unless overridden
+        email: { type: string, fieldType: text }
+        firstname: { type: string, fieldType: text }
+        lastname: { type: string, fieldType: text }
+        phone: { type: string, fieldType: text }
+        shopify_customer_id: { type: string, fieldType: text }
+        shopify_total_orders: { type: string, fieldType: text }
+        shopify_total_spent: { type: string, fieldType: text }
+        shopify_tags: { type: string, fieldType: text }
+        address: { type: string, fieldType: text }
+        city: { type: string, fieldType: text }
+        zip: { type: string, fieldType: text }
+        country: { type: string, fieldType: text }
+        email_marketing_state: { type: string, fieldType: text }
+        sms_marketing_state: { type: string, fieldType: text }
+        blood_group: { type: string, fieldType: text }
+        country: { type: string, fieldType: text }
+        address: { type: string, fieldType: text }
+
+    deals:
+      object: deals
+      properties:
+        shopify_order_id: { type: string, fieldType: text }
+        shopify_total_price: { type: string, fieldType: text }
+        createdate: { type: datetime, fieldType: date }
+
+
+    products:
+      object: products
+      properties:
+        shopify_product_id: { type: string, fieldType: text }
+        title: { type: string, fieldType: text }
+        sku: { type: string, fieldType: text }
+        color: { type: string, fieldType: text }
+
+mappings:
+  # name: customers_to_contacts
+  - name: customers_to_contacts
+    source: shopify.customers
+    target: hubspot.contacts
+    # default group can be overridden here if desired
+    target_group: contactinformation
+    upsert_key: email
+    field_map:
+      id: shopify_customer_id
+      first_name: firstname
+      last_name: lastname
+      email: email
+      phone: phone
+      orders_count: shopify_total_orders
+      total_spent: shopify_total_spent
+      tags: shopify_tags
+      default_address.address1: address
+      default_address.city: city
+      default_address.zip: zip
+      default_address.country: country
+      email_marketing_consent.state: email_marketing_state
+      sms_marketing_consent.state: sms_marketing_state
+      metafields.custom.blood_group: blood_group
+      metafields.custom.country: country
+
+  - name: orders_to_deals
+    source: shopify.orders
+    target: hubspot.deals
+    target_group: dealinformation
+    upsert_key: shopify_order_id
+    field_map:
+      id: shopify_order_id
+      order_number: dealname
+      total_price: amount
+      created_at: createdate
+      metafields.custom.address: address
+
+  - name: products_to_products
+    source: shopify.products
+    target: hubspot.products
+    target_group: productinformation
+    upsert_key: shopify_product_id
+    field_map:
+      id: shopify_product_id
+      title: name
+      sku: sku
+      metafields.custom.color: color

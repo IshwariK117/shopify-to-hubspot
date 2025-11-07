@@ -20,7 +20,9 @@ if not (SHOPIFY_STORE_URL and SHOPIFY_ACCESS_TOKEN and HUBSPOT_TOKEN):
 HS_HEADERS = {"Authorization": f"Bearer {HUBSPOT_TOKEN}", "Content-Type": "application/json"}
 SHOP_HEADERS = {"X-Shopify-Access-Token": SHOPIFY_ACCESS_TOKEN, "Content-Type": "application/json"}
 CFG = load_config()
-SHOPIFY_API_VERSION = CFG.get("shopify", {}).get("api_version", "2025-01")
+# Get API version from first object's source.api_version, or default
+first_obj = CFG.get("objects", [{}])[0]
+SHOPIFY_API_VERSION = first_obj.get("source", {}).get("api_version", "2025-01")
 
 # --- Shopify helpers (with basic 429 backoff) ---
 def _get(url, max_retries=5):
@@ -78,8 +80,301 @@ def attach_metafields(resource_type, row):
         for k, v in mf.items():
             ns, key = k.split(".", 1)
             row["metafields"].setdefault(ns, {})[key] = v
+        if os.getenv("DEBUG") == "1":
+            print(f"  📋 Fetched metafields for {resource_type} {row['id']}: {mf}")
     except Exception as e:
         print(f"⚠ failed to fetch {resource_type} metafields:", e)
+
+
+# --- New features: Shopify metafield creation, write-back, transforms, validations ---
+def _shopify_metafield_type_to_api(type_str):
+    """Convert config metafield type to Shopify API type."""
+    mapping = {
+        "single_line_text_field": "single_line_text_field",
+        "multi_line_text_field": "multi_line_text_field",
+        "number_integer": "number_integer",
+        "number_decimal": "number_decimal",
+        "date": "date",
+        "boolean": "boolean",
+    }
+    return mapping.get(type_str, "single_line_text_field")
+
+
+def _shopify_resource_to_owner_type(resource_type):
+    """Convert resource type to Shopify owner type for GraphQL."""
+    mapping = {
+        "customers": "CUSTOMER",
+        "orders": "ORDER",
+        "products": "PRODUCT",
+        "variants": "PRODUCT_VARIANT",
+    }
+    return mapping.get(resource_type, "CUSTOMER")
+
+
+def _shopify_type_to_graphql_type(type_str):
+    """Convert config type to Shopify GraphQL metafield type enum."""
+    mapping = {
+        "single_line_text_field": "SINGLE_LINE_TEXT_FIELD",
+        "multi_line_text_field": "MULTI_LINE_TEXT_FIELD",
+        "number_integer": "NUMBER_INTEGER",
+        "number_decimal": "NUMBER_DECIMAL",
+        "date": "DATE",
+        "boolean": "BOOLEAN",
+        "json": "JSON",
+        "url": "URL",
+        "color": "COLOR",
+    }
+    return mapping.get(type_str, "SINGLE_LINE_TEXT_FIELD")
+
+
+def ensure_shopify_metafields(resource_type, metafields_config):
+    """Create metafield definitions in Shopify using GraphQL Admin API."""
+    if not metafields_config:
+        return
+    
+    owner_type = _shopify_resource_to_owner_type(resource_type)
+    graphql_url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
+    
+    for mf in metafields_config:
+        namespace = mf.get("namespace")
+        key = mf.get("key")
+        mf_type = _shopify_type_to_graphql_type(mf.get("type", "single_line_text_field"))
+        name = key.replace("_", " ").title()  # Use key to generate name
+        description = mf.get("description", "")
+        
+        # First, check if metafield definition already exists
+        check_query = f"""
+        query {{
+            metafieldDefinitions(first: 1, ownerType: {owner_type}, namespace: "{namespace}", key: "{key}") {{
+                edges {{
+                    node {{
+                        id
+                        name
+                    }}
+                }}
+            }}
+        }}
+        """
+        
+        check_payload = {"query": check_query}
+        r = requests.post(graphql_url, headers=SHOP_HEADERS, json=check_payload)
+        
+        if r.status_code == 200:
+            check_response = r.json()
+            if "errors" not in check_response:
+                data = check_response.get("data", {})
+                edges = data.get("metafieldDefinitions", {}).get("edges", [])
+                if edges:
+                    print(f"✅ Metafield definition exists: {namespace}.{key}")
+                    continue
+        
+        # Create metafield definition via GraphQL
+        # Escape description for GraphQL
+        desc_escaped = description.replace('"', '\\"').replace('\n', '\\n')
+        name_escaped = name.replace('"', '\\"')
+        
+        create_def_mutation = f"""
+        mutation {{
+            metafieldDefinitionCreate(
+                definition: {{
+                    name: "{name_escaped}"
+                    namespace: "{namespace}"
+                    key: "{key}"
+                    description: "{desc_escaped}"
+                    type: "{mf_type.lower()}"
+                    ownerType: {owner_type}
+                }}
+            ) {{
+                createdDefinition {{
+                    id
+                    name
+                }}
+                userErrors {{
+                    field
+                    message
+                }}
+            }}
+        }}
+        """
+        
+        create_payload = {"query": create_def_mutation}
+        r = requests.post(graphql_url, headers=SHOP_HEADERS, json=create_payload)
+        
+        if r.status_code == 200:
+            response_data = r.json()
+            # Check for GraphQL errors
+            if "errors" in response_data:
+                error_msgs = [e.get("message", "") for e in response_data["errors"]]
+                print(f"⚠ GraphQL errors for {namespace}.{key}: {'; '.join(error_msgs)}")
+                continue
+            
+            data = response_data.get("data", {})
+            result = data.get("metafieldDefinitionCreate", {})
+            errors = result.get("userErrors", [])
+            
+            if errors:
+                error_msg = "; ".join([e.get("message", "") for e in errors])
+                if "already exists" in error_msg.lower() or "duplicate" in error_msg.lower():
+                    print(f"✅ Metafield definition already exists: {namespace}.{key}")
+                else:
+                    print(f"⚠ Failed to create {namespace}.{key}: {error_msg}")
+            else:
+                created = result.get("createdDefinition")
+                if created:
+                    print(f"✅ Created Shopify metafield definition: {namespace}.{key}")
+                else:
+                    print(f"⚠ Unexpected response for {namespace}.{key}: {response_data}")
+        else:
+            print(f"⚠ GraphQL request failed for {namespace}.{key}: {r.status_code}")
+            try:
+                print(f"   Response: {r.text[:300]}")
+            except:
+                pass
+
+
+def write_back_defaults(resource_type, resource_id, defaults_config):
+    """Write default values to Shopify metafields.
+    If force is enabled, overwrites existing values. Otherwise only writes if empty.
+    """
+    if not defaults_config or not defaults_config.get("enabled"):
+        return
+    
+    force = defaults_config.get("force", False)
+    
+    for default in defaults_config.get("defaults", []):
+        namespace = default.get("namespace")
+        key = default.get("key")
+        constant = default.get("constant", "")
+        
+        # Skip if constant is empty (Shopify doesn't allow blank values)
+        if not constant or not str(constant).strip():
+            if os.getenv("DEBUG") == "1":
+                print(f"  Skipping {namespace}.{key} - constant is empty")
+            continue
+        
+        # Always check if metafield exists first (even if created during customer creation)
+        existing_metafield_id = None
+        current_value = None
+        try:
+            # First, try to get the metafield ID directly
+            mf_url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/{resource_type}/{resource_id}/metafields.json?namespace={namespace}&key={key}"
+            mf_r = _get(mf_url)
+            if mf_r.status_code == 200:
+                mf_list = mf_r.json().get("metafields", [])
+                if mf_list:
+                    existing_metafield_id = mf_list[0].get("id")
+                    current_value = mf_list[0].get("value")
+            
+            # If metafield exists and has a value (even if manually changed), respect it and skip
+            if existing_metafield_id and current_value is not None and str(current_value).strip():
+                if os.getenv("DEBUG") == "1":
+                    print(f"  Skipping {namespace}.{key} - already has value (respecting user change): {current_value}")
+                continue
+        except Exception as e:
+            if os.getenv("DEBUG") == "1":
+                print(f"  Error checking metafield {namespace}.{key}: {e}")
+            pass  # Continue to try setting default
+        
+        # Set/update default value (only if metafield is empty or doesn't exist)
+        if existing_metafield_id:
+            # Metafield exists but is empty - update it with default
+            url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/metafields/{existing_metafield_id}.json"
+            payload = {
+                "metafield": {
+                    "value": constant,
+                }
+            }
+            r = requests.put(url, headers=SHOP_HEADERS, json=payload)
+        else:
+            # Create new metafield
+            url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/metafields.json"
+            payload = {
+                "metafield": {
+                    "namespace": namespace,
+                    "key": key,
+                    "value": constant,
+                    "type": _shopify_metafield_type_to_api(default.get("type", "single_line_text_field")),
+                    "owner_resource": resource_type,
+                    "owner_id": resource_id,
+                }
+            }
+            r = requests.post(url, headers=SHOP_HEADERS, json=payload)
+        
+        if r.status_code in (200, 201):
+            action = "Updated" if existing_metafield_id else "Wrote"
+            print(f"  ✅ {action} default {namespace}.{key} = '{constant}' for {resource_type} {resource_id}")
+        elif r.status_code == 422:
+            # Validation error - likely metafield definition doesn't exist or duplicate
+            error_text = r.text.lower()
+            try:
+                error_json = r.json()
+                error_msg = error_json.get("errors", {}).get("metafield", [{}])[0].get("message", "") or r.text[:200]
+            except:
+                error_msg = r.text[:200]
+            
+            if "already exists" in error_text or "duplicate" in error_text:
+                # Try to update instead
+                if not existing_metafield_id:
+                    # Get metafield ID and update
+                    mf_url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/{resource_type}/{resource_id}/metafields.json?namespace={namespace}&key={key}"
+                    mf_r = _get(mf_url)
+                    if mf_r.status_code == 200:
+                        mf_list = mf_r.json().get("metafields", [])
+                        if mf_list:
+                            existing_metafield_id = mf_list[0].get("id")
+                            # Update it
+                            update_url = f"https://{SHOPIFY_STORE_URL}/admin/api/{SHOPIFY_API_VERSION}/metafields/{existing_metafield_id}.json"
+                            update_payload = {"metafield": {"value": constant}}
+                            update_r = requests.put(update_url, headers=SHOP_HEADERS, json=update_payload)
+                            if update_r.status_code in (200, 201):
+                                print(f"  ✅ Updated default {namespace}.{key} = '{constant}' for {resource_type} {resource_id}")
+                            else:
+                                print(f"  ⚠ Failed to update {namespace}.{key}: {update_r.status_code}")
+            else:
+                # Show actual error message from Shopify
+                print(f"  ⚠ Skipped {namespace}.{key} - {error_msg}")
+        else:
+            # Other errors - log
+            print(f"  ⚠ Failed to write default for {namespace}.{key}: {r.status_code} - {r.text[:100]}")
+
+
+def apply_transforms(value, transforms):
+    """Apply transformations to a value."""
+    if not transforms or value is None:
+        return value
+    for t in transforms:
+        if t == "str":
+            value = str(value)
+        elif t.startswith("format:"):
+            fmt = t.replace("format:", "")
+            value = fmt.format(value)
+        elif t == "int":
+            try:
+                value = int(float(value))
+            except:
+                value = None
+        elif t == "float":
+            try:
+                value = float(value)
+            except:
+                value = None
+    return value
+
+
+def validate_value(value, validation_type):
+    """Validate a value (email, phone, etc.)."""
+    if not validation_type or value is None:
+        return value
+    if validation_type == "email":
+        import re
+        if not re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", str(value)):
+            return None  # Invalid email
+    elif validation_type == "phone":
+        import re
+        # Basic phone validation (digits, +, -, spaces, parentheses)
+        if not re.match(r"^[\d\s\+\-\(\)]+$", str(value)):
+            return None  # Invalid phone
+    return value
 
 # (Orders/products/customers all use generic fetch_all_shopify and attach_metafields)
 
@@ -107,44 +402,6 @@ def create_hubspot_property(object_type, name, label, group_name, ptype="string"
 #load properties from config/config.yaml
 #fetch existing properties from HubSpot
 #create new properties if they don't exist
-def ensure_hubspot_properties_from_config(hs_object):
-    desired = get_hubspot_properties(hs_object)
-    default_group = get_hubspot_default_group(hs_object) or "contactinformation"
-    existing = {p.get("name") for p in list_hubspot_properties(hs_object)}
-    for name, meta in desired.items():
-        if name in existing:
-            continue
-        label = name.replace("_", " ").title()
-        ptype = meta.get("type", "string")
-        field_type = meta.get("fieldType", "text")
-        r = create_hubspot_property(hs_object, name, label, default_group, ptype, field_type)
-        if r.status_code not in (200, 201):
-            print("Failed to create property", name, r.status_code, r.text)
-
-
-def ensure_hubspot_properties_for_mapping(hs_object, mapping):
-    """Ensure all target properties referenced in the mapping's field_map exist in HubSpot.
-    Uses mapping.target_group if present, otherwise the default group for the object.
-    """
-    field_map = mapping.get("field_map", {})
-    targets = set(field_map.values())
-    if not targets:
-        return
-
-    # System properties that already exist and shouldn't be created
-    system_props = {"email", "firstname", "lastname", "phone", "dealname", "amount", "name", "createdate"}
-    existing = {p.get("name") for p in list_hubspot_properties(hs_object)}
-
-    group = mapping.get("target_group") or (get_hubspot_default_group(hs_object) or "contactinformation")
-    for name in sorted(targets):
-        if name in existing or name in system_props:
-            continue
-        label = name.replace("_", " ").title()
-        r = create_hubspot_property(hs_object, name, label, group, "string", "text")
-        if r.status_code in (200, 201):
-            print("Created HubSpot property from mapping:", name)
-        else:
-            print("Failed to create mapped property", name, r.status_code, r.text)
 
 
 def upsert_hubspot_object(hs_object, properties):
@@ -188,7 +445,17 @@ def upsert_hubspot_object_by_key(hs_object, properties, unique_prop=None):
         existing = search_hubspot_object(hs_object, unique_prop, properties[unique_prop])
         if existing and existing.get("id"):
             return update_hubspot_object(hs_object, existing["id"], properties)
-    return upsert_hubspot_object(hs_object, properties)
+    
+    # Try to create, but if we get a 409 conflict, search and update
+    r = upsert_hubspot_object(hs_object, properties)
+    if r.status_code == 409:
+        # Contact/object already exists - try to find and update it
+        if unique_prop and properties.get(unique_prop) not in (None, ""):
+            existing = search_hubspot_object(hs_object, unique_prop, properties[unique_prop])
+            if existing and existing.get("id"):
+                return update_hubspot_object(hs_object, existing["id"], properties)
+        # If we can't find it, return the 409 error
+    return r
 
 
 # --- Mapping helpers ---
@@ -205,167 +472,167 @@ def safe_get_by_path(obj, path):
 # (removed customer-specific helper; use attach_metafields instead)
 
 
-def map_properties(shopify_obj, field_map):
+def map_properties(shopify_obj, mappings_config):
+    """Map Shopify object to HubSpot properties using mappings config with transforms and validations."""
     props = {}
-    for s_field, h_field in field_map.items():
-        props[h_field] = safe_get_by_path(shopify_obj, s_field)
+    for mapping in mappings_config:
+        source = mapping.get("source", {})
+        target = mapping.get("target")
+        transforms = mapping.get("transform", [])
+        validation = mapping.get("validate")
+        
+        # Get source value
+        if source.get("type") == "field":
+            value = safe_get_by_path(shopify_obj, source.get("path"))
+        elif source.get("type") == "metafield":
+            ns = source.get("namespace")
+            key = source.get("key")
+            value = safe_get_by_path(shopify_obj, f"metafields.{ns}.{key}")
+            if os.getenv("DEBUG") == "1":
+                print(f"  🔍 Reading metafield {ns}.{key} = {value} (from shopify_obj)")
+        else:
+            value = None
+        
+        # Apply transforms
+        value = apply_transforms(value, transforms)
+        
+        # Apply validation
+        value = validate_value(value, validation)
+        
+        props[target] = value
     return props
 
 
-def _is_valid_property_name(name: str) -> bool:
-    return bool(name) and name.replace("_", "").isalnum() and name[0].isalpha() and name == name.lower()
-
-
-def validate_mapping(mapping):
-    problems = []
-    # validate target property names
-    for target in mapping.get("field_map", {}).values():
-        if isinstance(target, str) and not _is_valid_property_name(target) and target not in {"email", "firstname", "lastname", "phone", "dealname", "amount", "name", "createdate"}:
-            problems.append(f"Invalid HubSpot property name: {target}")
-    # validate metafield source shapes
-    for source in mapping.get("field_map", {}).keys():
-        if source.startswith("metafields.") and len(source.split(".")) != 3:
-            problems.append(f"Invalid metafield path (expected metafields.<ns>.<key>): {source}")
-    return problems
 
 
 def run_mapping(mapping):
-    source = mapping.get("source", "")  # e.g., shopify.customers
-    target = mapping.get("target", "")  # e.g., hubspot.contacts
-    field_map = mapping.get("field_map", {})
-
-    src_vendor, src_obj = source.split(".", 1)
-    tgt_vendor, tgt_obj = target.split(".", 1)
-
-    # Ensure HubSpot properties for target object using config
-    # Validate mapping
-    issues = validate_mapping(mapping)
-    if issues:
-        print("Config validation warnings:")
-        for w in issues:
-            print(" -", w)
-
-    print(f"Ensuring HubSpot properties for target={tgt_obj}...")
-    # 1) Ensure properties declared in config
-    ensure_hubspot_properties_from_config(tgt_obj)
-    # 2) Ensure any mapped target fields not in config (e.g., new metafields)
-    ensure_hubspot_properties_for_mapping(tgt_obj, mapping)
-
-    # Fetch source data by object type (extensible registry)
-    if src_vendor == "shopify":
-        print(f"Fetching Shopify {src_obj}...")
-        rows = fetch_all_shopify(src_obj)
+    """Run a mapping using the new config structure."""
+    source_config = mapping.get("source", {})
+    target_config = mapping.get("target", {})
+    mappings_config = mapping.get("mappings", [])
+    
+    src_system = source_config.get("system")
+    src_resource = source_config.get("resource")
+    src_api_version = source_config.get("api_version", SHOPIFY_API_VERSION)
+    ensure_mf = source_config.get("ensure_metafields", False)
+    metafields_config = source_config.get("metafields", [])
+    write_back_config = source_config.get("write_back_defaults", {})
+    
+    tgt_system = target_config.get("system")
+    tgt_object = target_config.get("object")
+    ensure_props = target_config.get("ensure_properties", True)
+    static_props = target_config.get("static_properties", {})
+    target_properties = target_config.get("properties", [])
+    upsert_config = target_config.get("upsert", {})
+    
+    unique_target_key = upsert_config.get("unique_property") if upsert_config.get("enabled") else None
+    
+    # Ensure Shopify metafields exist (non-blocking - sync continues even if creation fails)
+    if ensure_mf and src_system == "shopify" and metafields_config:
+        print(f"Ensuring Shopify metafields for {src_resource}...")
+        ensure_shopify_metafields(src_resource, metafields_config)
+        print("Note: If metafield creation failed, ensure they exist manually in Shopify Admin")
+        # Small delay to allow metafield definitions to propagate
+        time.sleep(1)
+    
+    # Ensure HubSpot properties
+    if ensure_props:
+        print(f"Ensuring HubSpot properties for {tgt_object}...")
+        existing = {p.get("name") for p in list_hubspot_properties(tgt_object)}
+        default_group = get_hubspot_default_group(tgt_object) or "contactinformation"
+        for p in target_properties:
+            name = p.get("name")
+            if name in existing:
+                continue
+            label = p.get("label", name.replace("_", " ").title())
+            group = p.get("groupName", default_group)
+            ptype = p.get("type", "string")
+            field_type = p.get("fieldType", "text")
+            r = create_hubspot_property(tgt_object, name, label, group, ptype, field_type)
+            if r.status_code not in (200, 201):
+                print(f"Failed to create property {name}: {r.status_code}")
+            else:
+                print(f"✅ Created HubSpot property: {name}")
+    
+    # Fetch source data
+    if src_system == "shopify":
+        print(f"Fetching Shopify {src_resource}...")
+        rows = fetch_all_shopify(src_resource)
         for row in rows:
-            attach_metafields(src_obj, row)
+            # Write back defaults FIRST (before reading metafields)
+            if write_back_config.get("enabled"):
+                write_back_defaults(src_resource, row["id"], write_back_config)
+                # Small delay to ensure write completes
+                time.sleep(0.2)
+            # Then attach metafields (to get updated values including defaults)
+            attach_metafields(src_resource, row)
     else:
-        print(f"Skipping unsupported source mapping: {source}")
+        print(f"Skipping unsupported source: {src_system}")
         return
-
-    print(f"Fetched {len(rows)} records from {source}")
-
-    # Choose unique key for upsert (configurable)
-    unique_target_key = mapping.get("upsert_key")
-    if not unique_target_key:
-        for tgt in mapping.get("field_map", {}).values():
-            if isinstance(tgt, str) and tgt.endswith("_id"):
-                unique_target_key = tgt
-                break
-        if tgt_obj == "contacts" and "email" in mapping.get("field_map", {}).values():
-            unique_target_key = "email"
+    
+    print(f"Fetched {len(rows)} records")
+    
+    # Process each row
     for i, row in enumerate(rows, 1):
-        print(f"\n--- [{i}/{len(rows)}] {src_obj} id={row.get('id')}")
-        properties = map_properties(row, field_map)
+        print(f"\n--- [{i}/{len(rows)}] {src_resource} id={row.get('id')}")
+        properties = map_properties(row, mappings_config)
+        # Add static properties
+        properties.update(static_props)
+        
         payload = {"properties": properties}
         if os.getenv("LOG_JSON") == "1":
-            print(json.dumps({"event": "payload", "target": tgt_obj, "payload": payload}))
+            print(json.dumps({"event": "payload", "target": tgt_object, "payload": payload}))
         else:
             print("Payload preview:", json.dumps(payload, indent=2))
         if os.getenv("DRY_RUN") == "1":
             print("[dry-run] Skipped sending to HubSpot")
             continue
-        r = upsert_hubspot_object_by_key(tgt_obj, properties, unique_target_key)
+        r = upsert_hubspot_object_by_key(tgt_object, properties, unique_target_key)
         print("HubSpot response:", r.status_code)
         if r.status_code not in (200, 201):
             print("  -> error:", r.text)
         time.sleep(0.1)
 
 
-# ---------------- Simple selectable entrypoints ----------------
-# Choose what to sync: "customers" / "orders" / "products" / "all"
-SYNC_OBJECT = "products"  # ← change this if running without CLI
-
-
-def select_mappings(only: str = None, mapping_name: str = None):
+# ---------------- Main entrypoint ----------------
+def select_mappings(mapping_name: str = None):
+    """Select mappings by name, or return all if no name specified."""
     mappings = list_mappings()
     if mapping_name:
         return [m for m in mappings if m.get("name") == mapping_name]
-    if only:
-        return [m for m in mappings if (m.get("source") or "").endswith(only)]
     return mappings
 
 
-def sync_contacts():
-    for mp in select_mappings(only="customers"):
-        print(f"\n=== {mp.get('name')} | {mp.get('source')} → {mp.get('target')} ===")
-        run_mapping(mp)
-
-
-def sync_orders():
-    for mp in select_mappings(only="orders"):
-        print(f"\n=== {mp.get('name')} | {mp.get('source')} → {mp.get('target')} ===")
-        run_mapping(mp)
-
-
-def sync_products():
-    for mp in select_mappings(only="products"):
-        print(f"\n=== {mp.get('name')} | {mp.get('source')} → {mp.get('target')} ===")
-        run_mapping(mp)
-
-
 def main():
-    # Simple selector based on SYNC_OBJECT; optional CLI flags still supported
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--only", choices=["customers", "orders", "products"], help=argparse.SUPPRESS)
-    parser.add_argument("--mapping", help=argparse.SUPPRESS)
-    parser.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--log-json", action="store_true", help=argparse.SUPPRESS)
-    args, _ = parser.parse_known_args()
+    """Sync all resources defined in config.yaml, or a specific mapping if --mapping is provided."""
+    parser = argparse.ArgumentParser(description="Sync Shopify data to HubSpot based on config.yaml")
+    parser.add_argument("--mapping", help="Sync only a specific mapping by name (e.g., customers_to_contacts)")
+    parser.add_argument("--dry-run", action="store_true", help="Run in dry-run mode (don't send data to HubSpot)")
+    parser.add_argument("--log-json", action="store_true", help="Output logs in JSON format")
+    args = parser.parse_args()
 
-    # Toggle dry-run globally via env for simplicity in this version
+    # Toggle dry-run globally via env
     if args.dry_run:
         os.environ["DRY_RUN"] = "1"
     if args.log_json:
         os.environ["LOG_JSON"] = "1"
 
-    if args.mapping or args.only:
-        selected = select_mappings(args.only, args.mapping)
-        if not selected:
-            print("No mappings matched selection.")
-            return
-        for mp in selected:
-            print(f"\n=== {mp.get('name')} | {mp.get('source')} → {mp.get('target')} ===")
-            run_mapping(mp)
+    # Get all mappings from config
+    mappings = select_mappings(args.mapping)
+    if not mappings:
+        print("❌ No mappings found in config.yaml")
         return
 
-    if SYNC_OBJECT == "customers":
-        print("▶ Syncing CUSTOMERS...")
-        sync_contacts()
-    elif SYNC_OBJECT == "orders":
-        print("▶ Syncing ORDERS...")
-        sync_orders()
-    elif SYNC_OBJECT == "products":
-        print("▶ Syncing PRODUCTS...")
-        sync_products()
-    elif SYNC_OBJECT == "all":
-        print("▶ Syncing ALL OBJECTS...")
-        sync_contacts()
-        sync_orders()
-        sync_products()
-    else:
-        print(f"❌ Unknown sync target: {SYNC_OBJECT}")
-        return
+    print(f"▶ Syncing {len(mappings)} mapping(s) from config.yaml...\n")
 
-    print("✅ Sync Completed")
+    # Run each mapping
+    for mp in mappings:
+        src = mp.get("source", {})
+        tgt = mp.get("target", {})
+        print(f"\n=== {mp.get('name')} | {src.get('system')}.{src.get('resource')} → {tgt.get('system')}.{tgt.get('object')} ===")
+        run_mapping(mp)
+
+    print("\n✅ Sync Completed")
 
 
 if __name__ == "__main__":

@@ -12,49 +12,53 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
 
 
 def load_config() -> Dict[str, Any]:
+    """Load config from YAML file."""
     return _load_yaml(CONFIG_PATH)
 
 
-# Generic getters
-def get_shopify_object_definition(object_name: str) -> Dict[str, Any]:
+def list_objects() -> List[Dict[str, Any]]:
+    """Get all sync objects from config."""
     cfg = load_config()
-    return cfg.get("shopify", {}).get("objects", {}).get(object_name, {})
+    return cfg.get("objects", [])
 
 
-def get_hubspot_object_definition(object_name: str) -> Dict[str, Any]:
-    cfg = load_config()
-    return cfg.get("hubspot", {}).get("objects", {}).get(object_name, {})
-
-
-def get_hubspot_default_group(object_name: str) -> Optional[str]:
-    cfg = load_config()
-    return cfg.get("hubspot", {}).get("api", {}).get("default_groups", {}).get(object_name)
-
-
-def list_mappings() -> List[Dict[str, Any]]:
-    cfg = load_config()
-    return cfg.get("mappings", [])
-
-
-def get_mapping(mapping_name: str) -> Dict[str, Any]:
-    for m in list_mappings():
-        if m.get("name") == mapping_name:
-            return m
+def get_object_by_name(name: str) -> Dict[str, Any]:
+    """Get object by name."""
+    for obj in list_objects():
+        if obj.get("name") == name:
+            return obj
     return {}
 
 
-def get_field_map(mapping_name: str) -> Dict[str, str]:
-    mapping = get_mapping(mapping_name)
-    return mapping.get("field_map", {})
+def list_mappings() -> List[Dict[str, Any]]:
+    """Get all mappings (objects)."""
+    return list_objects()
 
 
-def get_upsert_keys(source_object_name: str) -> List[str]:
-    src_def = get_shopify_object_definition(source_object_name)
-    return src_def.get("upsert_keys", [])
+def get_mapping(mapping_name: str) -> Dict[str, Any]:
+    """Get mapping by name."""
+    return get_object_by_name(mapping_name)
+
+
+def get_hubspot_default_group(object_name: str) -> Optional[str]:
+    """Get default property group for HubSpot object."""
+    defaults = {
+        "contacts": "contactinformation",
+        "deals": "dealinformation",
+        "products": "productinformation"
+    }
+    return defaults.get(object_name)
 
 
 def get_hubspot_properties(object_name: str) -> Dict[str, Dict[str, str]]:
-    hs_def = get_hubspot_object_definition(object_name)
-    return hs_def.get("properties", {})
-
-
+    """Get HubSpot properties from config for an object."""
+    props = {}
+    for obj in list_objects():
+        if obj.get("target", {}).get("object") == object_name:
+            for p in obj.get("target", {}).get("properties", []):
+                props[p.get("name")] = {
+                    "type": p.get("type", "string"),
+                    "fieldType": p.get("fieldType", "text")
+                }
+            break
+    return props
